@@ -1,0 +1,186 @@
+name: mac-build
+# CUSTOM(crederere): builds the Paseo Custom Mac zips of one round. The source is the private
+# crederere/paseo-custom-source (read-only deploy key); this repository is public, so the
+# macOS minutes are free. paseo-custom-pipeline (lib/mac.js) dispatches it, downloads the
+# zips from the run's artifacts and publishes them with the signed feed; nothing here
+# publishes anything. Canonical copy: paseo-custom-pipeline/mac/mac-build.yml.
+run-name: "mac r${{ inputs.round }} (${{ inputs.ref }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or commit in crederere/paseo-custom-source"
+        required: true
+      round:
+        description: "Round number, for names"
+        required: true
+      identity_b64:
+        description: "packages/desktop/custom-build.json, base64"
+        required: true
+      arches:
+        description: 'JSON list: ["arm64","x64"]'
+        required: false
+        default: '["arm64","x64"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-build-r${{ inputs.round }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arches) }}
+    # Same runners as upstream's release workflow: actool 26 compiles the Icon Composer icon.
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-latest' || 'macos-26-intel' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: crederere/paseo-custom-source
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Write the round's identity
+        env:
+          IDENTITY_B64: ${{ inputs.identity_b64 }}
+          ROUND: ${{ inputs.round }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$IDENTITY_B64" | base64 --decode > packages/desktop/custom-build.json
+          node -e '
+            const j = require("./packages/desktop/custom-build.json");
+            if (j.schema !== "paseo-custom-build/v1" || !(j.round > 0) || String(j.round) !== process.env.ROUND) {
+              throw new Error("bad identity for round " + process.env.ROUND);
+            }
+            console.log("identity", j.version, "r" + j.round, String(j.commit || "").slice(0, 12));
+          '
+
+      - name: Signing keychain
+        env:
+          P12_B64: ${{ secrets.MAC_SIGN_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MAC_SIGN_P12_PASSWORD }}
+          SIGN_SHA1: ${{ secrets.MAC_SIGN_SHA1 }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/paseo-sign.keychain-db"
+          kcpw="$(openssl rand -hex 16)"
+          printf '%s' "$P12_B64" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          security import "$RUNNER_TEMP/sign.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign -f pkcs12
+          rm -f "$RUNNER_TEMP/sign.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          # Self-signed, so not "valid" (-v) for Gatekeeper; codesign takes it by hash.
+          security find-identity -p codesigning "$kc"
+          echo "PASEO_CUSTOM_MAC_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+          echo "PASEO_CUSTOM_MAC_SIGN_IDENTITY=$SIGN_SHA1" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          PASEO_DESKTOP_SMOKE: "1"
+          PASEO_DESKTOP_SMOKE_ARTIFACT_DIR: ${{ runner.temp }}/desktop-smoke
+          # Metro's workers run out of heap on the Intel runner otherwise (upstream's note).
+          NODE_OPTIONS: --max-old-space-size=${{ matrix.arch == 'arm64' && '4096' || '8192' }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          export PASEO_REAL_XCRUN="$(command -v xcrun)"
+          xcrun_bin="$(mktemp -d)"
+          cp scripts/macos-xcrun-retry.sh "$xcrun_bin/xcrun"
+          chmod +x "$xcrun_bin/xcrun"
+          export PATH="$xcrun_bin:$PATH"
+          npm run build:desktop -- --publish never --mac zip "--$ARCH" \
+            -c.mac.identity=- -c.mac.hardenedRuntime=false -c.mac.notarize=false \
+            -c.publish.owner=crederere -c.publish.repo=paseo-custom
+
+      - name: Check the app and name the zip
+        id: zip
+        env:
+          ARCH: ${{ matrix.arch }}
+          ROUND: ${{ inputs.round }}
+          WANT_SHA1: ${{ secrets.MAC_SIGN_SHA1 }}
+        run: |
+          set -euo pipefail
+          cd packages/desktop/release
+          ls -la
+          app="$(find . -maxdepth 2 -name Paseo.app -type d | head -n 1)"
+          zip="$(find . -maxdepth 1 -name '*.zip' | head -n 1)"
+          test -n "$app" && test -n "$zip"
+          version="$(node -p 'require("../custom-build.json").version')"
+          plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist"
+          cat "$app/Contents/Resources/custom-build.json"; echo
+          test -f "$app/Contents/Resources/custom-update/apply-update-mac.sh"
+          codesign --verify --deep --strict "$app"
+          codesign -dvv "$app" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Signature)'
+          codesign -dr - "$app"
+          leaf="$(codesign -dvvv --extract-certificates="$RUNNER_TEMP/cert" "$app" 2>/dev/null; openssl x509 -inform DER -in "$RUNNER_TEMP/cert0" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')"
+          if [ "$leaf" != "$WANT_SHA1" ]; then echo "::error::the app is not signed with the fork's certificate"; exit 1; fi
+          echo "signed with the fork's certificate"
+          name="Paseo-Custom-${version}-r${ROUND}-mac-${ARCH}.zip"
+          mkdir -p upload
+          mv "$zip" "upload/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "path=$PWD/upload/$name" >> "$GITHUB_OUTPUT"
+          ls -la upload
+
+      - name: Rehearse an update with the shipped helper
+        env:
+          ZIP: ${{ steps.zip.outputs.path }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/rehearse"
+          mkdir -p "$work/Applications"
+          ditto -x -k "$ZIP" "$work/Applications"
+          touch "$work/Applications/Paseo.app/Contents/Resources/OLD-MARKER"
+          cp "$work/Applications/Paseo.app/Contents/Resources/custom-update/apply-update-mac.sh" "$work/helper.sh"
+          cp "$ZIP" "$work/update.zip"
+          sleep 600 & standin=$!
+          ( sleep 3; kill "$standin" ) &
+          bash "$work/helper.sh" "$standin" "$work/update.zip" "$work/Applications/Paseo.app" 1 "$work/helper.log"
+          cat "$work/helper.log"
+          test ! -e "$work/Applications/Paseo.app/Contents/Resources/OLD-MARKER"
+          test ! -e "$work/update.zip"
+          codesign --verify --deep --strict "$work/Applications/Paseo.app"
+          grep -q "reopened" "$work/helper.log"
+          sleep 15
+          pgrep -fl "$work/Applications/Paseo.app/Contents/MacOS/Paseo" || { echo "::error::the swapped app did not start"; exit 1; }
+          pkill -f "$work/Applications/Paseo.app/Contents/" || true
+          if ls -a "$work/Applications" | grep -q '^\.paseo-update'; then echo "::error::staging folder left behind"; exit 1; fi
+          echo "rehearsal ok"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paseo-mac-${{ matrix.arch }}
+          path: ${{ steps.zip.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload smoke diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.arch }}
+          path: ${{ runner.temp }}/desktop-smoke
+          if-no-files-found: ignore
+          retention-days: 7
