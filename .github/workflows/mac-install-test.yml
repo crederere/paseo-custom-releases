@@ -1,0 +1,47 @@
+name: mac-install-test
+# CUSTOM(crederere): installs the latest published round with install-mac.sh on a clean
+# GitHub Mac, the way a person would, and checks that the app starts. Run after a round
+# is published (paseo-custom-pipeline dispatches it). Canonical copy:
+# paseo-custom-pipeline/mac/mac-install-test.yml.
+run-name: "install test (${{ inputs.note }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "Why (e.g. r73 published)"
+        required: false
+        default: "manual"
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Install with the published one-liner
+        env:
+          PASEO_INSTALL_NO_OPEN: "1"
+        run: curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/main/install-mac.sh" | bash
+      - name: Check and start it
+        run: |
+          set -euo pipefail
+          app=/Applications/Paseo.app
+          [ -d "$app" ] || app="$HOME/Applications/Paseo.app"
+          cat "$app/Contents/Resources/custom-build.json"; echo
+          xattr -l "$app" | grep -c quarantine && { echo "::error::quarantine flag present"; exit 1; } || true
+          codesign --verify --deep --strict "$app"
+          codesign -dr - "$app"
+          open "$app"
+          sleep 25
+          pgrep -fl "$app/Contents/MacOS/Paseo" || { echo "::error::Paseo did not start"; exit 1; }
+          log_dir="$HOME/Library/Logs/Paseo"
+          ls -la "$log_dir" 2>/dev/null || true
+          grep -h "custom-update" "$log_dir"/*.log 2>/dev/null | tail -20 || true
+          pkill -f "$app/Contents/" || true
