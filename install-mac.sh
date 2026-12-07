@@ -69,6 +69,9 @@ if ! mv "$TMP/app/Paseo.app" "$DEST/Paseo.app"; then
   fail "$DEST 에 넣지 못했습니다."
 fi
 xattr -dr com.apple.quarantine "$DEST/Paseo.app" 2>/dev/null || true
+# The official app's updater (Squirrel.Mac) stages its updates here; one left behind would put
+# the official build back over this one on the next quit.
+rm -rf "$HOME/Library/Caches/sh.paseo.desktop.ShipIt" 2>/dev/null || true
 
 say "설치 완료: $DEST/Paseo.app ($VERSION-r$ROUND)"
 say "앞으로는 앱이 스스로 업데이트합니다."
