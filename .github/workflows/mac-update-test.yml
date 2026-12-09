@@ -1,0 +1,197 @@
+name: mac-update-test
+# CUSTOM(crederere): proves the Mac self-update end to end on a clean GitHub Mac. Installs an
+# older published round (inputs.from) from its own release, the way install-mac.sh does, starts
+# it, and sends the same desktop commands the "재시작해서 설치" button sends (check_app_update,
+# then install_app_update) through the app's own bridge (window.paseoDesktop.invoke over the
+# DevTools port PASEO_ELECTRON_FLAGS opens). The app has to find the newer round on the release
+# channel, download and verify its zip, quit, and let apply-update-mac.sh swap the bundle and
+# reopen it. Canonical copy: paseo-custom-pipeline/mac/mac-update-test.yml.
+run-name: "update test r${{ inputs.from }} -> latest (${{ inputs.note }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "Older published round to install first (e.g. 73)"
+        required: true
+      note:
+        description: "Why (e.g. r74 published)"
+        required: false
+        default: "manual"
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the older round from its release
+        env:
+          FROM: ${{ inputs.from }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) ARCH=arm64 ;;
+            x86_64) ARCH=x64 ;;
+            *) echo "::error::unsupported CPU $(uname -m)"; exit 1 ;;
+          esac
+          if [ "$ARCH" = x64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then ARCH=arm64; fi
+          old="$RUNNER_TEMP/old"
+          mkdir -p "$old"
+          curl -fsSL "https://github.com/$REPO/releases/download/r$FROM/feed.json" -o "$old/feed.json"
+          file="$(plutil -extract "mac.$ARCH.file" raw -o - "$old/feed.json")"
+          sha="$(plutil -extract "mac.$ARCH.sha512" raw -o - "$old/feed.json")"
+          round="$(plutil -extract "mac.$ARCH.round" raw -o - "$old/feed.json")"
+          [ "$round" = "$FROM" ] || { echo "::error::the r$FROM feed lists mac.$ARCH round $round"; exit 1; }
+          curl -fsSL "https://github.com/$REPO/releases/download/r$FROM/$file" -o "$old/$file"
+          got="$(openssl dgst -sha512 -binary "$old/$file" | base64 | tr -d '\n')"
+          [ "$got" = "$sha" ] || { echo "::error::r$FROM zip does not match its feed (SHA-512)"; exit 1; }
+          rm -rf /Applications/Paseo.app
+          ditto -x -k "$old/$file" /Applications
+          codesign --verify --deep --strict /Applications/Paseo.app
+          echo "installed:"; cat /Applications/Paseo.app/Contents/Resources/custom-build.json; echo
+          curl -fsSL "https://github.com/$REPO/releases/latest/download/feed.json" -o "$old/latest-feed.json"
+          latest="$(plutil -extract "mac.$ARCH.round" raw -o - "$old/latest-feed.json")"
+          echo "newest mac.$ARCH round on the release channel: $latest"
+          [ "$latest" -gt "$FROM" ] || { echo "::error::the channel has nothing newer than r$FROM"; exit 1; }
+          echo "LATEST=$latest" >> "$GITHUB_ENV"
+
+      - name: Start it and press install through the app's own bridge
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/press-install.mjs" <<'EOF'
+          // Finds the app window that has window.paseoDesktop, then sends check_app_update and
+          // install_app_update like the update card's install button does.
+          const port = process.argv[2];
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          async function pages() {
+            try {
+              const r = await fetch(`http://127.0.0.1:${port}/json/list`);
+              return (await r.json()).filter((t) => t.type === "page" && t.webSocketDebuggerUrl);
+            } catch {
+              return [];
+            }
+          }
+          function connect(url) {
+            return new Promise((resolve, reject) => {
+              const ws = new WebSocket(url);
+              const waiting = new Map();
+              let next = 1;
+              ws.onmessage = (ev) => {
+                const msg = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+                const done = waiting.get(msg.id);
+                if (done) {
+                  waiting.delete(msg.id);
+                  done(msg);
+                }
+              };
+              ws.onclose = () => {
+                for (const done of waiting.values()) done({ closed: true });
+                waiting.clear();
+              };
+              ws.onerror = () => reject(new Error("devtools websocket error"));
+              ws.onopen = () =>
+                resolve({
+                  evaluate(expression, timeoutMs) {
+                    const id = next++;
+                    ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+                    return new Promise((res) => {
+                      const timer = setTimeout(() => {
+                        waiting.delete(id);
+                        res({ timedOut: true });
+                      }, timeoutMs);
+                      waiting.set(id, (msg) => {
+                        clearTimeout(timer);
+                        res(msg);
+                      });
+                    });
+                  },
+                  close: () => ws.close(),
+                });
+            });
+          }
+          let app = null;
+          const until = Date.now() + 180000;
+          while (!app && Date.now() < until) {
+            for (const p of await pages()) {
+              try {
+                const c = await connect(p.webSocketDebuggerUrl);
+                const r = await c.evaluate("typeof window.paseoDesktop?.invoke === 'function'", 10000);
+                if (r.result?.result?.value === true) {
+                  app = c;
+                  console.log(`app window: ${p.url}`);
+                  break;
+                }
+                c.close();
+              } catch {}
+            }
+            if (!app) await sleep(2000);
+          }
+          if (!app) {
+            console.error("no app window with window.paseoDesktop within 3 minutes");
+            process.exit(1);
+          }
+          async function invoke(command, args, timeoutMs) {
+            const expression = `window.paseoDesktop.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)}).then((v) => JSON.stringify(v ?? null), (e) => JSON.stringify({ thrown: String((e && e.message) || e) }))`;
+            const r = await app.evaluate(expression, timeoutMs);
+            if (r.closed) return { closed: true };
+            if (r.timedOut) return { timedOut: true };
+            if (r.result?.exceptionDetails) return { exception: r.result.exceptionDetails.text };
+            return JSON.parse(r.result?.result?.value ?? "null");
+          }
+          const check = await invoke("check_app_update", { releaseChannel: "stable" }, 300000);
+          console.log(`check_app_update: ${JSON.stringify(check)}`);
+          const install = await invoke("install_app_update", { releaseChannel: "stable" }, 900000);
+          console.log(`install_app_update: ${JSON.stringify(install)}`);
+          if (install.closed || install.installed === true) {
+            console.log("the app is quitting for the update");
+            process.exit(0);
+          }
+          console.error("the app did not start the update");
+          process.exit(1);
+          EOF
+          export PASEO_ELECTRON_FLAGS="--remote-debugging-address=127.0.0.1 --remote-debugging-port=9333"
+          /Applications/Paseo.app/Contents/MacOS/Paseo > "$RUNNER_TEMP/app-old.log" 2>&1 &
+          node "$RUNNER_TEMP/press-install.mjs" 9333
+
+      - name: Wait for the swap and check the new app
+        run: |
+          set -euo pipefail
+          app=/Applications/Paseo.app
+          round_now() { node -p 'require("/Applications/Paseo.app/Contents/Resources/custom-build.json").round' 2>/dev/null || echo 0; }
+          for _ in $(seq 1 120); do
+            if [ "$(round_now)" = "$LATEST" ] && pgrep -f "$app/Contents/MacOS/Paseo" > /dev/null; then break; fi
+            sleep 2
+          done
+          echo "now installed:"; cat "$app/Contents/Resources/custom-build.json"; echo
+          [ "$(round_now)" = "$LATEST" ] || { echo "::error::still r$(round_now) after the update (want r$LATEST)"; exit 1; }
+          codesign --verify --deep --strict "$app"
+          codesign -dr - "$app"
+          sleep 10
+          pgrep -fl "$app/Contents/MacOS/Paseo" || { echo "::error::the updated app is not running"; exit 1; }
+          log_dir="$HOME/Library/Logs/Paseo"
+          cat "$log_dir/custom-update-mac.log"
+          grep -q "reopened" "$log_dir/custom-update-mac.log" || { echo "::error::the helper did not reopen the app"; exit 1; }
+          if ls -a /Applications | grep -q '^\.paseo-update'; then echo "::error::staging folder left behind"; exit 1; fi
+          grep -h "custom-update" "$log_dir"/*.log 2>/dev/null | tail -n 30 || true
+          pkill -f "$app/Contents/" || true
+          echo "update ok: r${{ inputs.from }} -> r$LATEST"
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          ls -la "$HOME/Library/Logs/Paseo" || true
+          tail -n 150 "$HOME/Library/Logs/Paseo/"*.log || true
+          tail -n 80 "$RUNNER_TEMP/app-old.log" || true
+          ls -laR "$HOME/Library/Caches/paseo-custom-updater" || true
